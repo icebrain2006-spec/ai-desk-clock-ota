@@ -897,6 +897,8 @@ def wake_word_loop():
     mode = "wake"  # wake | chime_drain | record
     max_rec_rms = 0.0
     last_meter_ts = 0.0
+    ambient_rms = 180.0  # Continuously tracked quiet room noise floor during idle wake mode
+    partial_hits = 0
     drain_chunks = 0
     frames = []
     heard_speech = False
@@ -942,27 +944,21 @@ def wake_word_loop():
                     frames = []
                     heard_speech = False
                     silent_chunks = 0
-                    noise_samples = []
-                    speech_thresh = 450.0
+                    # Use pre-calibrated idle ambient floor (never pollute threshold with chime tail or first syllable!)
+                    speech_thresh = max(420.0, min(900.0, ambient_rms * 2.2))
                     rec_idx = 0
                     max_rec_rms = 0.0
                     last_meter_ts = 0.0
                     set_ai_state(status="listening", question=trigger_label, answer="👂 듣는 중... 지금 말씀하세요!")
                 continue
 
-            # Mode 2: zero-lag real-time recording (NO full-vocab Vosk here -> 1x real-time speed!)
+            # Mode 2: zero-lag real-time recording with pre-calibrated threshold
             if mode == "record":
                 frames.append(pcm16k.tobytes())
                 c_rms = float(np.sqrt(np.mean(pcm16k.astype(np.float32) ** 2)))
                 if c_rms > max_rec_rms:
                     max_rec_rms = c_rms
                 rec_idx += 1
-                if rec_idx <= 3:
-                    noise_samples.append(c_rms)
-                    if rec_idx == 3:
-                        avg_noise = sum(noise_samples) / len(noise_samples)
-                        speech_thresh = max(450.0, avg_noise * 2.0)
-                    continue
                 if c_rms >= speech_thresh:
                     heard_speech = True
                     silent_chunks = 0
@@ -972,13 +968,13 @@ def wake_word_loop():
                 now_t = time.time()
                 if now_t - last_meter_ts >= 0.24:
                     last_meter_ts = now_t
-                    lvl = max(1, min(6, int(c_rms / max(300.0, speech_thresh * 0.5))))
+                    lvl = max(1, min(6, int(c_rms / max(220.0, speech_thresh * 0.45))))
                     bars = "▮" * lvl + "▯" * (6 - lvl)
                     lbl = f"🔴 말소리 감지 중 {bars} ({rec_idx * 0.08:.1f}초)" if heard_speech else f"👂 듣는 중 {bars} ({rec_idx * 0.08:.1f}초)"
                     set_ai_state(status="listening", answer=lbl)
-                if (heard_speech and silent_chunks >= 8) or rec_idx >= max_chunks:
+                if (heard_speech and silent_chunks >= 10) or rec_idx >= max_chunks:
                     mode = "wake"
-                    print(f"[REC] chunks={rec_idx} max_rms={max_rec_rms:.0f} thresh={speech_thresh:.0f} heard={heard_speech}", flush=True)
+                    print(f"[REC] chunks={rec_idx} max_rms={max_rec_rms:.0f} thresh={speech_thresh:.0f} amb={ambient_rms:.0f} heard={heard_speech}", flush=True)
                     if frames:
                         buf = io.BytesIO()
                         with wave.open(buf, "wb") as wf:
@@ -996,13 +992,22 @@ def wake_word_loop():
                         set_ai_state(status="idle")
                     frames = []
                     rec = _build_recognizer(wake_name)
+                    partial_hits = 0
                 continue
 
             # Mode 0: idle wake-word listening (discard audio while thinking/speaking/cooldown)
             with state_lock:
                 st = ai_state["status"]
             if st != "idle" or (time.time() - last_speaking_end_ts) < 0.6:
+                partial_hits = 0
                 continue
+
+            # Track quiet ambient noise floor continuously for instant accurate VAD threshold
+            idle_rms = float(np.sqrt(np.mean(pcm16k.astype(np.float32) ** 2)))
+            if idle_rms < ambient_rms * 1.8:
+                ambient_rms = 0.92 * ambient_rms + 0.08 * idle_rms
+            elif idle_rms < 500.0:
+                ambient_rms = 0.98 * ambient_rms + 0.02 * idle_rms
 
             if manual_voice_trigger.is_set():
                 manual_voice_trigger.clear()
@@ -1010,37 +1015,60 @@ def wake_word_loop():
                 max_sec = max(3, min(8, int(s.get("mic_seconds", "5"))))
                 max_chunks = int(max_sec / 0.08)
                 trigger_label = "버튼 음성 질문"
-                set_ai_state(status="listening", question=trigger_label, answer="듣고 있습니다... 말씀이 끝나면 자동 답변합니다.")
+                set_ai_state(status="listening", question=trigger_label, answer="👂 듣는 중... 지금 말씀하세요!")
                 threading.Thread(target=play_chime, daemon=True).start()
                 mode = "chime_drain"
-                drain_chunks = 3  # ~0.24s chime drain without stopping arecord!
+                drain_chunks = 2  # ~0.16s fast drain without stopping arecord!
+                partial_hits = 0
                 continue
 
             s_cur = get_settings()
             if s_cur.get("wakeword_enabled", "1") != "1" or is_sleep_mode():
+                partial_hits = 0
                 continue
             new_name = (s_cur.get("wakeword_name") or "헤이렉스").strip() or "헤이렉스"
             if new_name != wake_name:
                 wake_name = new_name
                 rec = _build_recognizer(wake_name)
+                partial_hits = 0
                 print(f"[VOSK] Wake word updated to: {wake_name}", flush=True)
 
-            # FinalResult only (no PartialResult forced-matches on short/loud sounds)
+            # Check BOTH PartialResult (2-hit instant wake!) and FinalResult with distractor grammar
             if rec.AcceptWaveform(pcm16k.tobytes()):
                 res_txt = json.loads(rec.Result()).get("text", "")
+                partial_hits = 0
                 if res_txt:
                     print(f"[VOSK] heard: '{res_txt}'", flush=True)
                 if matches_wakeword(res_txt, wake_name):
-                    print(f"[VOSK] Wake word detected: '{res_txt}'", flush=True)
+                    print(f"[VOSK] Wake word detected (final): '{res_txt}'", flush=True)
                     max_sec = max(3, min(8, int(s_cur.get("mic_seconds", "5"))))
                     max_chunks = int(max_sec / 0.08)
                     trigger_label = f"{wake_name} 호출"
-                    set_ai_state(status="listening", question=trigger_label, answer=f"✅ 호출됨: '{res_txt}' — 듣는 중...")
+                    set_ai_state(status="listening", question=trigger_label, answer=f"✅ 호출됨: '{res_txt}' — 말씀하세요!")
                     threading.Thread(target=play_chime, daemon=True).start()
                     mode = "chime_drain"
-                    drain_chunks = 3
+                    drain_chunks = 2
                 elif res_txt:
                     set_ai_state(answer=f"👂 대기 인식: '{res_txt}' ('{wake_name}' 호출 대기 중)")
+            else:
+                p_txt = json.loads(rec.PartialResult()).get("partial", "")
+                if matches_wakeword(p_txt, wake_name):
+                    partial_hits += 1
+                    if partial_hits >= 2:
+                        print(f"[VOSK] Wake word detected (partial): '{p_txt}'", flush=True)
+                        max_sec = max(3, min(8, int(s_cur.get("mic_seconds", "5"))))
+                        max_chunks = int(max_sec / 0.08)
+                        trigger_label = f"{wake_name} 호출"
+                        set_ai_state(status="listening", question=trigger_label, answer=f"✅ 호출됨: '{p_txt}' — 말씀하세요!")
+                        threading.Thread(target=play_chime, daemon=True).start()
+                        mode = "chime_drain"
+                        drain_chunks = 2
+                        partial_hits = 0
+                else:
+                    partial_hits = 0
+                    # Prevent long background chatter from swallowing a subsequent wake word
+                    if len(p_txt.split()) >= 5:
+                        rec.Reset()
         except Exception as e:
             print(f"WakeWord loop error: {e}", flush=True)
             time.sleep(0.5)
