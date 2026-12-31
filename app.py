@@ -941,6 +941,9 @@ def wake_word_loop():
             if mode == "record":
                 frames.append(pcm16k.tobytes())
                 c_rms = float(np.sqrt(np.mean(pcm16k.astype(np.float32) ** 2)))
+                if rec_idx == 0:
+                    max_rec_rms = 0.0
+                max_rec_rms = max(max_rec_rms, c_rms)
                 try:
                     if rec_q.AcceptWaveform(pcm16k.tobytes()):
                         live_txt = json.loads(rec_q.Result()).get("text", "").strip()
@@ -949,9 +952,9 @@ def wake_word_loop():
                     if live_txt and live_txt != last_live_txt:
                         last_live_txt = live_txt
                         print(f"[CAPTION] '{live_txt}'", flush=True)
-                        set_ai_state(status="listening", question=live_txt, answer=f"👂 {live_txt}")
-                except Exception:
-                    pass
+                        set_ai_state(status="listening", question=f"듣는 중: {live_txt}", answer=f"👂 {live_txt}")
+                except Exception as e:
+                    print(f"[CAPTION_ERR] {e}", flush=True)
                 rec_idx += 1
                 if rec_idx <= 3:
                     noise_samples.append(c_rms)
@@ -968,6 +971,13 @@ def wake_word_loop():
                     silent_chunks += 1
                 if (heard_speech and silent_chunks >= 8) or rec_idx >= max_chunks:
                     mode = "wake"
+                    try:
+                        tail_txt = json.loads(rec_q.FinalResult()).get("text", "").strip()
+                        if tail_txt:
+                            last_live_txt = tail_txt
+                    except Exception as e:
+                        print(f"[CAPTION_FINAL_ERR] {e}", flush=True)
+                    print(f"[REC] chunks={rec_idx} max_rms={max_rec_rms:.0f} thresh={speech_thresh:.0f} heard={heard_speech} caption='{last_live_txt}'", flush=True)
                     final_q = last_live_txt or trigger_label
                     last_live_txt = ""
                     if frames:
