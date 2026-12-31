@@ -375,6 +375,76 @@ def _clean_tts_text(text: str) -> str:
     return text.replace("*", "").replace("#", "").replace("`", "").strip()
 
 
+def _stream_tts_gapless(text: str, voice: str, s: dict) -> bool:
+    """True gapless streaming: edge-tts audio chunks -> ffmpeg pipe:0 -> aplay (ONE continuous stream, zero pauses!)."""
+    vol_pct = max(5, min(800, int(s.get("volume", "500"))))
+    use_bt = s.get("audio_output", "internal") == "bluetooth" and bool(s.get("bt_mac", "").strip())
+
+    def _run_stream(alsa_dev: str, fmt: str, gain: float) -> bool:
+        ff = None
+        ap = None
+        try:
+            ff = subprocess.Popen(
+                [
+                    "ffmpeg", "-loglevel", "error", "-i", "pipe:0",
+                    "-af", f"volume={gain:.2f}",
+                    "-ar", "48000", "-ac", "2", "-f", "wav", "-c:a", fmt, "pipe:1",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            ap = subprocess.Popen(
+                ["aplay", "-q", "-D", alsa_dev],
+                stdin=ff.stdout,
+                stderr=subprocess.DEVNULL,
+            )
+            ff.stdout.close()
+
+            async def _pump():
+                comm = edge_tts.Communicate(text, voice)
+                async for chunk in comm.stream():
+                    if chunk["type"] == "audio":
+                        try:
+                            ff.stdin.write(chunk["data"])
+                            ff.stdin.flush()
+                        except BrokenPipeError:
+                            break
+                try:
+                    ff.stdin.close()
+                except Exception:
+                    pass
+
+            asyncio.run(_pump())
+            ff.wait(timeout=30)
+            rc = ap.wait(timeout=90)
+            return rc == 0
+        except Exception as e:
+            print(f"[TTS] stream error: {e}", flush=True)
+            for p in (ap, ff):
+                if p is not None:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+            return False
+
+    if use_bt:
+        bt_mac = s.get("bt_mac", "").strip()
+        bt_gain = (vol_pct / 100.0) if vol_pct <= 100 else 1.0
+        for alsa_dev in (f"plug:bluealsa:DEV={bt_mac},PROFILE=a2dp", f"bluealsa:DEV={bt_mac},PROFILE=a2dp"):
+            if _run_stream(alsa_dev, "pcm_s16le", bt_gain):
+                return True
+
+    vol_gain = vol_pct / 100.0
+    set_amp_power(True)
+    time.sleep(0.05)
+    try:
+        return _run_stream("plughw:sndrpigooglevoi,0", "pcm_s32le", vol_gain)
+    finally:
+        set_amp_power(False)
+
+
 def speak_text(text: str):
     def _run():
         global last_speaking_end_ts
@@ -387,8 +457,7 @@ def speak_text(text: str):
                 if not clean:
                     return
                 subprocess.run(["pkill", "-x", "aplay"], stderr=subprocess.DEVNULL)
-                mp3_bytes = _synth_tts_mp3_bytes(clean, voice)
-                _play_mp3_bytes_piped(mp3_bytes, s)
+                _stream_tts_gapless(clean, voice, s)
             except Exception as e:
                 set_ai_state(status="error", answer=f"음성 출력 오류: {e}")
                 time.sleep(2)
@@ -460,7 +529,7 @@ def _get_gemini_client_and_cfg(s: dict):
 
 
 def ask_gemini_stream_and_speak(prompt_text: str = None, audio_bytes: bytes = None) -> str:
-    """Stream Gemini response sentence-by-sentence directly into pipelined TTS playback."""
+    """Stream Gemini text live to screen, then play entire reply in ONE gapless edge-tts->ffmpeg->aplay stream."""
     global last_speaking_end_ts
     s = get_settings()
     voice = s.get("voice", "ko-KR-SunHiNeural")
@@ -473,128 +542,48 @@ def ask_gemini_stream_and_speak(prompt_text: str = None, audio_bytes: bytes = No
     elif prompt_text:
         contents.append(prompt_text)
 
-    tts_q: queue.Queue = queue.Queue()
-    audio_q: queue.Queue = queue.Queue(maxsize=4)
-    playback_started = False
-
-    def _synth_worker():
-        """Prefetch edge-tts MP3 for upcoming sentences while current sentence is playing."""
-        try:
-            while True:
-                sent = tts_q.get()
-                if sent is None:
-                    break
-                clean = _clean_tts_text(sent)
-                if not clean:
-                    continue
-                mp3_bytes = _synth_tts_mp3_bytes(clean, voice)
-                if mp3_bytes:
-                    audio_q.put(mp3_bytes)
-        except Exception as e:
-            print(f"[TTS] prefetch error: {e}", flush=True)
-        finally:
-            audio_q.put(None)
-
-    def _play_worker():
-        global last_speaking_end_ts
-        with tts_lock:
-            subprocess.run(["pkill", "-x", "aplay"], stderr=subprocess.DEVNULL)
-            amp_on = False
-            try:
-                while True:
-                    mp3_bytes = audio_q.get()
-                    if mp3_bytes is None:
-                        break
-                    s_cur = get_settings()
-                    use_bt = s_cur.get("audio_output", "internal") == "bluetooth" and bool(s_cur.get("bt_mac", "").strip())
-                    if not amp_on and not use_bt:
-                        set_amp_power(True)
-                        time.sleep(0.05)
-                        amp_on = True
-                    set_ai_state(status="speaking")
-                    _play_mp3_bytes_piped(mp3_bytes, s_cur, manage_amp=use_bt)
-            except Exception as e:
-                set_ai_state(status="error", answer=f"음성 출력 오류: {e}")
-                time.sleep(1.5)
-            finally:
-                set_amp_power(False)
-                last_speaking_end_ts = time.time()
-                set_ai_state(status="idle")
-
-    synth_thread = threading.Thread(target=_synth_worker, daemon=True)
-    worker = threading.Thread(target=_play_worker, daemon=True)
-    synth_thread.start()
-    worker.start()
-
     full_raw = ""
-    pending = ""
-    action_checked = False
-    sent_end_re = re.compile(r"([.!?\n]+)\s*")
-
-    def _flush_sentences(force=False):
-        nonlocal pending, playback_started
-        while True:
-            m = sent_end_re.search(pending)
-            if not m:
-                break
-            end_pos = m.end()
-            cand = pending[:end_pos].strip()
-            if len(cand) >= 4 or force:
-                pending = pending[end_pos:]
-                if cand:
-                    tts_q.put(cand)
-                    playback_started = True
-            else:
-                break
-        if force and pending.strip():
-            tts_q.put(pending.strip())
-            pending = ""
-            playback_started = True
-
     try:
-        try:
-            stream = client.models.generate_content_stream(model=model, contents=contents, config=cfg)
-        except Exception:
-            fallback_cfg = types.GenerateContentConfig(system_instruction=build_system_prompt(), temperature=0.6)
-            stream = client.models.generate_content_stream(model=model, contents=contents, config=fallback_cfg)
-
+        stream = client.models.generate_content_stream(model=model, contents=contents, config=cfg)
         for chunk in stream:
             piece = chunk.text or ""
             if not piece:
                 continue
             full_raw += piece
-            pending += piece
-
-            if not action_checked and ("]" in pending or len(pending) > 32):
-                vol_m = re.search(r"\[ACTION:VOLUME:(\d+)\]", pending)
-                if vol_m:
-                    new_vol = max(5, min(800, int(vol_m.group(1))))
-                    update_settings({"volume": str(new_vol)})
-                    pending = re.sub(r"\[ACTION:VOLUME:\d+\]\s*", "", pending)
-                    full_raw = re.sub(r"\[ACTION:VOLUME:\d+\]\s*", "", full_raw)
-                action_checked = True
-
             display_txt = re.sub(r"\[ACTION:VOLUME:\d+\]\s*", "", full_raw).strip()
             if display_txt:
                 set_ai_state(answer=display_txt)
-            if action_checked:
-                _flush_sentences(force=False)
+    except Exception:
+        resp = client.models.generate_content(model=model, contents=contents, config=cfg)
+        full_raw = (resp.text or "").strip()
 
-        # Final cleanup if tag wasn't stripped earlier
-        vol_m = re.search(r"\[ACTION:VOLUME:(\d+)\]", pending)
-        if vol_m:
-            new_vol = max(5, min(800, int(vol_m.group(1))))
-            update_settings({"volume": str(new_vol)})
-            pending = re.sub(r"\[ACTION:VOLUME:\d+\]\s*", "", pending)
-            full_raw = re.sub(r"\[ACTION:VOLUME:\d+\]\s*", "", full_raw)
+    vol_m = re.search(r"\[ACTION:VOLUME:(\d+)\]", full_raw)
+    if vol_m:
+        new_vol = max(5, min(800, int(vol_m.group(1))))
+        update_settings({"volume": str(new_vol)})
+        full_raw = re.sub(r"\[ACTION:VOLUME:\d+\]\s*", "", full_raw).strip()
 
-        _flush_sentences(force=True)
-    finally:
-        tts_q.put(None)
-        if not playback_started:
-            worker.join(timeout=5)
+    answer = full_raw.strip()
+    if answer:
+        set_ai_state(status="speaking", answer=answer)
+        def _speak_now():
+            global last_speaking_end_ts
+            with tts_lock:
+                subprocess.run(["pkill", "-x", "aplay"], stderr=subprocess.DEVNULL)
+                try:
+                    _stream_tts_gapless(_clean_tts_text(answer), voice, get_settings())
+                except Exception as e:
+                    set_ai_state(status="error", answer=f"음성 출력 오류: {e}")
+                    time.sleep(1.5)
+                finally:
+                    set_amp_power(False)
+                    last_speaking_end_ts = time.time()
+                    set_ai_state(status="idle")
+        threading.Thread(target=_speak_now, daemon=True).start()
+    else:
+        set_ai_state(status="idle")
 
-    return re.sub(r"\[ACTION:VOLUME:\d+\]\s*", "", full_raw).strip()
+    return answer
 
 
 def ask_gemini(prompt_text: str = None, audio_bytes: bytes = None) -> str:
@@ -891,7 +880,7 @@ def wake_word_loop():
     proc = None
     wake_name = cur_name
     rec = _build_recognizer(wake_name)
-    rec_q = None
+    rec_q = vosk.KaldiRecognizer(model, 16000)  # Reusable full-vocab recognizer for instant live captions
     last_live_txt = ""
     mode = "wake"  # wake | chime_drain | record
     drain_chunks = 0
@@ -942,25 +931,26 @@ def wake_word_loop():
                     noise_samples = []
                     speech_thresh = 450.0
                     rec_idx = 0
-                    rec_q = vosk.KaldiRecognizer(model, 16000)
+                    rec_q.Reset()
                     last_live_txt = ""
+                    set_ai_state(status="listening", question=trigger_label, answer="👂 듣는 중... 지금 말씀하세요!")
                 continue
 
             # Mode 2: recording user question directly from live persistent stream (+ real-time caption)
             if mode == "record":
                 frames.append(pcm16k.tobytes())
-                if rec_q is not None:
-                    try:
-                        if rec_q.AcceptWaveform(pcm16k.tobytes()):
-                            live_txt = json.loads(rec_q.Result()).get("text", "").strip()
-                        else:
-                            live_txt = json.loads(rec_q.PartialResult()).get("partial", "").strip()
-                        if live_txt and live_txt != last_live_txt:
-                            last_live_txt = live_txt
-                            set_ai_state(status="listening", question=live_txt, answer=f"👂 {live_txt}")
-                    except Exception:
-                        pass
                 c_rms = float(np.sqrt(np.mean(pcm16k.astype(np.float32) ** 2)))
+                try:
+                    if rec_q.AcceptWaveform(pcm16k.tobytes()):
+                        live_txt = json.loads(rec_q.Result()).get("text", "").strip()
+                    else:
+                        live_txt = json.loads(rec_q.PartialResult()).get("partial", "").strip()
+                    if live_txt and live_txt != last_live_txt:
+                        last_live_txt = live_txt
+                        print(f"[CAPTION] '{live_txt}'", flush=True)
+                        set_ai_state(status="listening", question=live_txt, answer=f"👂 {live_txt}")
+                except Exception:
+                    pass
                 rec_idx += 1
                 if rec_idx <= 3:
                     noise_samples.append(c_rms)
@@ -969,13 +959,14 @@ def wake_word_loop():
                         speech_thresh = max(450.0, avg_noise * 2.2)
                     continue
                 if c_rms >= speech_thresh:
+                    if not heard_speech and not last_live_txt:
+                        set_ai_state(status="listening", answer="🔴 말소리 감지 중...")
                     heard_speech = True
                     silent_chunks = 0
                 elif heard_speech:
                     silent_chunks += 1
                 if (heard_speech and silent_chunks >= 8) or rec_idx >= max_chunks:
                     mode = "wake"
-                    rec_q = None
                     final_q = last_live_txt or trigger_label
                     last_live_txt = ""
                     if frames:
