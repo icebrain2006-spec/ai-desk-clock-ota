@@ -453,7 +453,6 @@ def _get_gemini_client_and_cfg(s: dict):
     cfg = types.GenerateContentConfig(
         system_instruction=build_system_prompt(),
         temperature=0.6,
-        thinking_config=types.ThinkingConfig(thinking_budget=0),
     )
     return gemini_client_cache["client"], model, cfg
 

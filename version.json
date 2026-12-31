@@ -1,11 +1,11 @@
 {
   "project": "ai-desk-clock",
-  "version": "v1.0.14",
-  "updated_at": "2026-12-31T19:30:06",
+  "version": "v1.0.15",
+  "updated_at": "2026-12-31T19:33:19",
   "files": {
     "app.py": {
-      "sha256": "e4406c1d768aa19cfb8bda5dd1c449080ed6b58af7b28a29f6e615d09eac4427",
-      "size": 55000
+      "sha256": "77b86980bddb9d288df97ecfc615ecd95f4573af605efcf9d51eeae600f0e2ce",
+      "size": 54935
     },
     "templates/clock.html": {
       "sha256": "35ffea56a63ac7b5ed53b00f45c988dfd62acb33b6410825792ad5ac569872d5",
