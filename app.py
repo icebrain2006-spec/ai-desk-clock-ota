@@ -1025,10 +1025,12 @@ def wake_word_loop():
                     max_sec = max(3, min(8, int(s_cur.get("mic_seconds", "5"))))
                     max_chunks = int(max_sec / 0.08)
                     trigger_label = f"{wake_name} 호출"
-                    set_ai_state(status="listening", question=trigger_label, answer="듣고 있습니다... 말씀이 끝나면 자동 답변합니다.")
+                    set_ai_state(status="listening", question=trigger_label, answer=f"✅ 호출됨: '{res_txt}' — 듣는 중...")
                     threading.Thread(target=play_chime, daemon=True).start()
                     mode = "chime_drain"
                     drain_chunks = 3
+                elif res_txt:
+                    set_ai_state(answer=f"👂 대기 인식: '{res_txt}' ('{wake_name}' 호출 대기 중)")
         except Exception as e:
             print(f"WakeWord loop error: {e}", flush=True)
             time.sleep(0.5)
