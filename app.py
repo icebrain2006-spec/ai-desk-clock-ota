@@ -845,11 +845,12 @@ def wake_word_loop():
     def _build_recognizer(wname: str):
         # Distractor grammar dramatically boosts in-vocab wake word accuracy ("제미나이", "알렉스", etc.)
         # while absorbing common Korean words & noises so they don't force-match the wake word.
+        # Avoid distractors that acoustically collide with "제미나이" ("재", "아니", "이", "네", "아")
         distractors = [
-            "야", "이", "아", "어", "네", "응", "아니", "안녕", "오늘", "날씨", "시간", "시계",
+            "야", "어", "응", "안녕", "오늘", "날씨", "시간", "시계",
             "엄마", "아빠", "여기", "저기", "뭐야", "있어", "없어", "그래", "좋아", "싫어",
-            "해줘", "재", "지금", "내일", "어제", "하나", "둘", "셋", "방송", "뉴스", "음악",
-            "소리", "알았어", "잠깐", "진짜", "정말", "우리", "내가", "너는", "그래서", "그런데",
+            "해줘", "지금", "내일", "어제", "하나", "둘", "셋", "방송", "뉴스", "음악",
+            "소리", "알았어", "잠깐", "진짜", "정말", "우리", "너는", "그래서", "그런데",
             "어때", "맞아", "이거", "저거", "그거", "왜", "뭐", "누구", "어디", "언제",
         ]
         # Only include words in vocab; Vosk safely ignores OOV distractors
