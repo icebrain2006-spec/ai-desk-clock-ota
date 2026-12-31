@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=800, initial-scale=1.0, user-scalable=no">
+<title>AI 탁상시계</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  body {
+    width: 100vw; height: 100vh; overflow: hidden;
+    background: radial-gradient(circle at 20% 20%, #152238 0%, #090d16 70%);
+    color: #f1f5f9;
+    font-family: 'NanumSquareRound', 'NanumGothic', sans-serif;
+    display: grid;
+    grid-template-columns: 58% 42%;
+    padding: 14px;
+    gap: 14px;
+  }
+  .left {
+    display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+  }
+  .top-bar {
+    display: flex; justify-content: space-between; align-items: center;
+    background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 16px; padding: 10px 16px;
+  }
+  .date-text { font-size: 20px; font-weight: 700; color: #cbd5e1; }
+  .weather-box { display: flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 700; color: #38bdf8; }
+  .clock-card {
+    flex: 1;
+    display: flex; flex-direction: column; justify-content: center; align-items: center;
+    background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 22px; padding: 10px;
+  }
+  .time-row { display: flex; align-items: baseline; gap: 8px; }
+  .time-hm { font-size: 108px; font-weight: 800; letter-spacing: -3px; line-height: 1; color: #ffffff; text-shadow: 0 0 28px rgba(56,189,248,0.28); }
+  .time-side { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+  .time-ampm { font-size: 22px; font-weight: 700; color: #38bdf8; }
+  .time-sec { font-size: 32px; font-weight: 700; color: #94a3b8; }
+  .weather-sub { margin-top: 6px; font-size: 14px; color: #94a3b8; }
+  .ai-card {
+    background: rgba(56,189,248,0.09); border: 1px solid rgba(56,189,248,0.28);
+    border-radius: 16px; padding: 10px 14px; min-height: 92px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .ai-header { display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: #7dd3fc; font-weight: 700; margin-bottom: 4px; }
+  .status-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #22c55e; margin-right: 6px; }
+  .status-dot.listening { background: #ef4444; box-shadow: 0 0 10px #ef4444; }
+  .status-dot.thinking { background: #f59e0b; box-shadow: 0 0 10px #f59e0b; }
+  .status-dot.speaking { background: #38bdf8; box-shadow: 0 0 10px #38bdf8; }
+  .ai-answer { font-size: 15px; line-height: 1.38; color: #f8fafc; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+  .actions { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .btn {
+    background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14);
+    color: #f8fafc; border-radius: 12px; padding: 9px 4px;
+    font-size: 13px; font-weight: 700; cursor: pointer; text-align: center;
+  }
+  .btn:active { background: rgba(56,189,248,0.3); transform: scale(0.98); }
+  .btn.primary { background: rgba(56,189,248,0.22); border-color: rgba(56,189,248,0.5); }
+
+  .right {
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .cal-card {
+    background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 18px; padding: 12px;
+  }
+  .cal-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 17px; font-weight: 800; color: #e2e8f0; }
+  .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; text-align: center; }
+  .cal-dow { font-size: 12px; font-weight: 700; color: #94a3b8; padding-bottom: 4px; }
+  .cal-dow.sun { color: #f87171; }
+  .cal-dow.sat { color: #60a5fa; }
+  .cal-day {
+    font-size: 14px; font-weight: 600; padding: 5px 0; border-radius: 8px; position: relative; cursor: pointer;
+  }
+  .cal-day.sun { color: #fca5a5; }
+  .cal-day.sat { color: #93c5fd; }
+  .cal-day.today { background: #0284c7; color: #ffffff; font-weight: 800; }
+  .cal-day.selected:not(.today) { background: rgba(255,255,255,0.16); }
+  .cal-day.has-event::after {
+    content: ""; position: absolute; bottom: 2px; left: 50%; transform: translateX(-50%);
+    width: 4px; height: 4px; border-radius: 50%; background: #fbbf24;
+  }
+  .events-card {
+    flex: 1;
+    background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 18px; padding: 12px; display: flex; flex-direction: column; overflow: hidden;
+  }
+  .events-title { font-size: 14px; font-weight: 800; color: #7dd3fc; margin-bottom: 6px; display: flex; justify-content: space-between; }
+  .event-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
+  .event-item {
+    background: rgba(255,255,255,0.06); border-left: 3px solid #38bdf8;
+    border-radius: 6px; padding: 5px 8px; font-size: 13px; color: #f1f5f9;
+  }
+  .event-empty { font-size: 13px; color: #64748b; margin-top: 8px; }
+  .alarm-bar { margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,0.08); font-size: 12px; color: #fbbf24; display: flex; justify-content: space-between; }
+
+  /* 1. Day Mode (08:00 - 19:00): White background */
+  body.day {
+    background: #f8fafc;
+    color: #0f172a;
+  }
+  body.day .top-bar,
+  body.day .clock-card,
+  body.day .cal-card,
+  body.day .events-card {
+    background: #ffffff;
+    border-color: #cbd5e1;
+  }
+  body.day .date-text,
+  body.day .cal-header { color: #1e293b; }
+  body.day .weather-box,
+  body.day .time-ampm,
+  body.day .ai-header,
+  body.day .events-title { color: #0284c7; }
+  body.day .time-hm { color: #0f172a; text-shadow: none; }
+  body.day .time-sec,
+  body.day .weather-sub,
+  body.day .cal-dow,
+  body.day .event-empty { color: #475569; }
+  body.day .ai-card { background: #e0f2fe; border-color: #7dd3fc; }
+  body.day .ai-answer,
+  body.day .event-item { color: #0f172a; }
+  body.day .event-item { background: #f1f5f9; border-left-color: #0284c7; }
+  body.day .btn { background: #e2e8f0; border-color: #cbd5e1; color: #0f172a; }
+  body.day .btn.primary { background: #0284c7; border-color: #0284c7; color: #ffffff; }
+  body.day .alarm-bar { border-top-color: #cbd5e1; color: #b45309; }
+  body.day .cal-day.sun { color: #dc2626; }
+  body.day .cal-day.sat { color: #2563eb; }
+  body.day .cal-day.selected:not(.today) { background: #e2e8f0; }
+
+  /* 3. Sleep Mode (00:00 - 08:00): Pure black, half-size dim gray clock only */
+  body.sleep {
+    background: #000000 !important;
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+  }
+  body.sleep .right,
+  body.sleep .top-bar,
+  body.sleep .weather-sub,
+  body.sleep .ai-card,
+  body.sleep .actions,
+  body.sleep .time-side {
+    display: none !important;
+  }
+  body.sleep .left {
+    width: 100%;
+    height: 100%;
+    justify-content: center;
+    align-items: center;
+  }
+  body.sleep .clock-card {
+    background: transparent !important;
+    border: none !important;
+  }
+  body.sleep .time-hm {
+    font-size: 54px;
+    color: #4b5563;
+    text-shadow: none;
+    letter-spacing: 0;
+  }
+</style>
+</head>
+<body>
+  <div class="left">
+    <div class="top-bar">
+      <div class="date-text" id="dateText">----년 --월 --일 (-)</div>
+      <div class="weather-box" id="weatherTop">🌡️ --°C</div>
+    </div>
+
+    <div class="clock-card">
+      <div class="time-row">
+        <div class="time-hm" id="timeHM">--:--</div>
+        <div class="time-side">
+          <div class="time-ampm" id="timeAmPm">AM</div>
+          <div class="time-sec" id="timeSec">00</div>
+        </div>
+      </div>
+      <div class="weather-sub" id="weatherSub">날씨 정보를 불러오는 중...</div>
+    </div>
+
+    <div class="ai-card">
+      <div class="ai-header">
+        <span><span class="status-dot" id="statusDot"></span><span id="statusLabel">Gemini AI 대기 중</span></span>
+        <span id="remoteUrl" style="font-size:12px; color:#94a3b8;"></span>
+      </div>
+      <div class="ai-answer" id="aiAnswer">스마트폰 리모컨 또는 화면 버튼으로 AI에게 질문해 보세요.</div>
+    </div>
+
+    <div class="actions">
+      <button class="btn primary" onclick="triggerVoice()">음성 질문</button>
+      <button class="btn" onclick="triggerBriefing()">오늘 브리핑</button>
+      <button class="btn" onclick="triggerTest()">소리 테스트</button>
+    </div>
+  </div>
+
+  <div class="right">
+    <div class="cal-card">
+      <div class="cal-header">
+        <span id="calTitle">----년 --월</span>
+        <span style="font-size:12px; color:#94a3b8;" id="apiBadge">API 미설정</span>
+      </div>
+      <div class="cal-grid" id="calGrid"></div>
+    </div>
+
+    <div class="events-card">
+      <div class="events-title">
+        <span id="selectedDateLabel">오늘의 일정</span>
+        <span id="eventCount">0건</span>
+      </div>
+      <div class="event-list" id="eventList">
+        <div class="event-empty">등록된 일정이 없습니다.</div>
+      </div>
+      <div class="alarm-bar">
+        <span id="alarmInfo">등록된 알람 없음</span>
+        <span id="verInfo">:8080/remote</span>
+      </div>
+    </div>
+  </div>
+
+<script>
+let allEvents = [];
+let selectedDate = new Date().toISOString().slice(0, 10);
+const weekdays = ['일', '월', '화', '수', '목', '금', '토'];
+
+document.getElementById('remoteUrl').textContent = location.host + '/remote';
+
+function applyThemeByHour(hour) {
+  const mode = (hour >= 8 && hour < 19) ? 'day' : (hour >= 19 ? 'night' : 'sleep');
+  document.body.classList.remove('day', 'night', 'sleep');
+  document.body.classList.add(mode);
+}
+
+function updateClock() {
+  const now = new Date();
+  const h24 = now.getHours();
+  applyThemeByHour(h24);
+  const ampm = h24 >= 12 ? 'PM' : 'AM';
+  const h12 = h24 % 12 || 12;
+  const hh = String(h12).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+
+  document.getElementById('timeHM').textContent = `${hh}:${mm}`;
+  document.getElementById('timeAmPm').textContent = ampm;
+  document.getElementById('timeSec').textContent = ss;
+  document.getElementById('dateText').textContent =
+    `${now.getFullYear()}년 ${now.getMonth()+1}월 ${now.getDate()}일 (${weekdays[now.getDay()]})`;
+}
+
+function renderCalendar() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  const todayStr = `${y}-${String(m+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
+
+  document.getElementById('calTitle').textContent = `${y}년 ${m+1}월`;
+  const grid = document.getElementById('calGrid');
+  grid.innerHTML = '';
+
+  ['일','월','화','수','목','금','토'].forEach((d, idx) => {
+    const el = document.createElement('div');
+    el.className = 'cal-dow' + (idx===0?' sun':idx===6?' sat':'');
+    el.textContent = d;
+    grid.appendChild(el);
+  });
+
+  const firstDow = new Date(y, m, 1).getDay();
+  const daysInMonth = new Date(y, m + 1, 0).getDate();
+  const eventDates = new Set(allEvents.map(e => e.date));
+
+  for (let i = 0; i < firstDow; i++) {
+    grid.appendChild(document.createElement('div'));
+  }
+  for (let d = 1; d <= daysInMonth; d++) {
+    const ds = `${y}-${String(m+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
+    const dow = (firstDow + d - 1) % 7;
+    const el = document.createElement('div');
+    let cls = 'cal-day';
+    if (dow === 0) cls += ' sun';
+    if (dow === 6) cls += ' sat';
+    if (ds === todayStr) cls += ' today';
+    if (ds === selectedDate) cls += ' selected';
+    if (eventDates.has(ds)) cls += ' has-event';
+    el.className = cls;
+    el.textContent = d;
+    el.onclick = () => { selectedDate = ds; renderCalendar(); renderEvents(); };
+    grid.appendChild(el);
+  }
+}
+
+function renderEvents() {
+  const todayStr = new Date().toISOString().slice(0, 10);
+  document.getElementById('selectedDateLabel').textContent =
+    selectedDate === todayStr ? '오늘의 일정' : `${selectedDate} 일정`;
+  const filtered = allEvents.filter(e => e.date === selectedDate);
+  document.getElementById('eventCount').textContent = `${filtered.length}건`;
+  const list = document.getElementById('eventList');
+  if (!filtered.length) {
+    list.innerHTML = '<div class="event-empty">등록된 일정이 없습니다.</div>';
+    return;
+  }
+  list.innerHTML = filtered.map(e =>
+    `<div class="event-item">${e.time ? `<b>${e.time}</b> ` : ''}${e.title}</div>`
+  ).join('');
+}
+
+const statusMap = {
+  idle: 'Gemini AI 대기 중',
+  listening: '음성을 듣는 중...',
+  thinking: 'Gemini가 생각하는 중...',
+  speaking: '음성으로 답변 중...',
+  error: '안내 / 오류',
+};
+
+let knownVersion = '';
+
+async function pollState() {
+  try {
+    const r = await fetch('/api/state');
+    const d = await r.json();
+
+    if (d.app_version) {
+      if (knownVersion && knownVersion !== d.app_version) {
+        location.reload();
+        return;
+      }
+      knownVersion = d.app_version;
+      const vi = document.getElementById('verInfo');
+      if (vi) vi.textContent = `${d.app_version} · :8080/remote`;
+    }
+
+    if (d.weather) {
+      document.getElementById('weatherTop').textContent = `${d.weather.temp}°C ${d.weather.desc}`;
+      document.getElementById('weatherSub').textContent =
+        `${d.weather.city} · ${d.weather.desc} · 최저 ${d.weather.tmin}° / 최고 ${d.weather.tmax}° · 습도 ${d.weather.humidity}% · 볼륨 ${d.volume || 20}%`;
+    }
+    if (d.local_ip) {
+      document.getElementById('remoteUrl').textContent = `${d.local_ip}:8080/remote`;
+    }
+
+    const st = d.ai.status || 'idle';
+    const dot = document.getElementById('statusDot');
+    dot.className = 'status-dot ' + st;
+    document.getElementById('statusLabel').textContent = statusMap[st] || st;
+    document.getElementById('aiAnswer').textContent = d.ai.last_answer || '';
+
+    const badge = document.getElementById('apiBadge');
+    badge.textContent = d.has_api_key ? 'Gemini 연결됨' : 'API 키 필요';
+    badge.style.color = d.has_api_key ? '#4ade80' : '#fbbf24';
+
+    if (d.display_mode) {
+      document.body.classList.remove('day', 'night', 'sleep');
+      document.body.classList.add(d.display_mode);
+    }
+
+    allEvents = d.events || [];
+    renderCalendar();
+    renderEvents();
+
+    const activeAlarms = (d.alarms || []).filter(a => a.enabled);
+    document.getElementById('alarmInfo').textContent = activeAlarms.length
+      ? `알람: ${activeAlarms.map(a => a.time).join(', ')}`
+      : '등록된 알람 없음';
+  } catch (e) {}
+}
+
+function triggerVoice() { fetch('/api/ask_voice', { method: 'POST' }); }
+function triggerBriefing() { fetch('/api/briefing', { method: 'POST' }); }
+function triggerTest() { fetch('/api/tts_test', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({}) }); }
+
+updateClock();
+setInterval(updateClock, 1000);
+pollState();
+setInterval(pollState, 2000);
+</script>
+</body>
+</html>
