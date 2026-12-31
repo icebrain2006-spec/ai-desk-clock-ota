@@ -891,6 +891,8 @@ def wake_word_loop():
     proc = None
     wake_name = cur_name
     rec = _build_recognizer(wake_name)
+    rec_q = None
+    last_live_txt = ""
     mode = "wake"  # wake | chime_drain | record
     drain_chunks = 0
     frames = []
@@ -940,11 +942,24 @@ def wake_word_loop():
                     noise_samples = []
                     speech_thresh = 450.0
                     rec_idx = 0
+                    rec_q = vosk.KaldiRecognizer(model, 16000)
+                    last_live_txt = ""
                 continue
 
-            # Mode 2: recording user question directly from live persistent stream
+            # Mode 2: recording user question directly from live persistent stream (+ real-time caption)
             if mode == "record":
                 frames.append(pcm16k.tobytes())
+                if rec_q is not None:
+                    try:
+                        if rec_q.AcceptWaveform(pcm16k.tobytes()):
+                            live_txt = json.loads(rec_q.Result()).get("text", "").strip()
+                        else:
+                            live_txt = json.loads(rec_q.PartialResult()).get("partial", "").strip()
+                        if live_txt and live_txt != last_live_txt:
+                            last_live_txt = live_txt
+                            set_ai_state(status="listening", question=live_txt, answer=f"👂 {live_txt}")
+                    except Exception:
+                        pass
                 c_rms = float(np.sqrt(np.mean(pcm16k.astype(np.float32) ** 2)))
                 rec_idx += 1
                 if rec_idx <= 3:
@@ -960,6 +975,9 @@ def wake_word_loop():
                     silent_chunks += 1
                 if (heard_speech and silent_chunks >= 8) or rec_idx >= max_chunks:
                     mode = "wake"
+                    rec_q = None
+                    final_q = last_live_txt or trigger_label
+                    last_live_txt = ""
                     if frames:
                         buf = io.BytesIO()
                         with wave.open(buf, "wb") as wf:
@@ -970,7 +988,7 @@ def wake_word_loop():
                         wav_bytes = buf.getvalue()
                         threading.Thread(
                             target=_process_question_audio,
-                            args=(wav_bytes, trigger_label, wake_name),
+                            args=(wav_bytes, final_q, wake_name),
                             daemon=True,
                         ).start()
                     else:

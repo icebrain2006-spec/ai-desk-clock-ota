@@ -346,6 +346,10 @@ async function pollState() {
     dot.className = 'status-dot ' + st;
     document.getElementById('statusLabel').textContent = statusMap[st] || st;
     document.getElementById('aiAnswer').textContent = d.ai.last_answer || '';
+    // Poll fast while actively listening/thinking/speaking so live voice caption updates smoothly
+    const nextPollMs = (st === 'idle') ? 1500 : 350;
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(pollState, nextPollMs);
 
     const badge = document.getElementById('apiBadge');
     badge.textContent = d.has_api_key ? 'Gemini 연결됨' : 'API 키 필요';
@@ -364,9 +368,13 @@ async function pollState() {
     document.getElementById('alarmInfo').textContent = activeAlarms.length
       ? `알람: ${activeAlarms.map(a => a.time).join(', ')}`
       : '등록된 알람 없음';
-  } catch (e) {}
+  } catch (e) {
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(pollState, 2000);
+  }
 }
 
+let pollTimer = null;
 function triggerVoice() { fetch('/api/ask_voice', { method: 'POST' }); }
 function triggerBriefing() { fetch('/api/briefing', { method: 'POST' }); }
 function triggerTest() { fetch('/api/tts_test', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({}) }); }
@@ -374,7 +382,6 @@ function triggerTest() { fetch('/api/tts_test', { method: 'POST', headers: {'Con
 updateClock();
 setInterval(updateClock, 1000);
 pollState();
-setInterval(pollState, 2000);
 </script>
 </body>
 </html>
