@@ -309,7 +309,7 @@ def _synth_tts_mp3_bytes(text: str, voice: str) -> bytes:
     return asyncio.run(_gen())
 
 
-def _play_mp3_bytes_piped(mp3_bytes: bytes, s: dict) -> bool:
+def _play_mp3_bytes_piped(mp3_bytes: bytes, s: dict, manage_amp: bool = True) -> bool:
     """Decode MP3 -> PCM via ffmpeg piped directly into aplay (low latency, zero temp WAV files)."""
     if not mp3_bytes:
         return False
@@ -361,12 +361,14 @@ def _play_mp3_bytes_piped(mp3_bytes: bytes, s: dict) -> bool:
                 return True
 
     vol_gain = vol_pct / 100.0
-    set_amp_power(True)
-    time.sleep(0.05)
+    if manage_amp:
+        set_amp_power(True)
+        time.sleep(0.05)
     try:
         return _run_pipe("plughw:sndrpigooglevoi,0", "pcm_s32le", vol_gain)
     finally:
-        set_amp_power(False)
+        if manage_amp:
+            set_amp_power(False)
 
 
 def _clean_tts_text(text: str) -> str:
@@ -472,23 +474,45 @@ def ask_gemini_stream_and_speak(prompt_text: str = None, audio_bytes: bytes = No
         contents.append(prompt_text)
 
     tts_q: queue.Queue = queue.Queue()
+    audio_q: queue.Queue = queue.Queue(maxsize=4)
     playback_started = False
 
-    def _tts_worker():
+    def _synth_worker():
+        """Prefetch edge-tts MP3 for upcoming sentences while current sentence is playing."""
+        try:
+            while True:
+                sent = tts_q.get()
+                if sent is None:
+                    break
+                clean = _clean_tts_text(sent)
+                if not clean:
+                    continue
+                mp3_bytes = _synth_tts_mp3_bytes(clean, voice)
+                if mp3_bytes:
+                    audio_q.put(mp3_bytes)
+        except Exception as e:
+            print(f"[TTS] prefetch error: {e}", flush=True)
+        finally:
+            audio_q.put(None)
+
+    def _play_worker():
         global last_speaking_end_ts
         with tts_lock:
             subprocess.run(["pkill", "-x", "aplay"], stderr=subprocess.DEVNULL)
+            amp_on = False
             try:
                 while True:
-                    sent = tts_q.get()
-                    if sent is None:
+                    mp3_bytes = audio_q.get()
+                    if mp3_bytes is None:
                         break
-                    clean = _clean_tts_text(sent)
-                    if not clean:
-                        continue
+                    s_cur = get_settings()
+                    use_bt = s_cur.get("audio_output", "internal") == "bluetooth" and bool(s_cur.get("bt_mac", "").strip())
+                    if not amp_on and not use_bt:
+                        set_amp_power(True)
+                        time.sleep(0.05)
+                        amp_on = True
                     set_ai_state(status="speaking")
-                    mp3_bytes = _synth_tts_mp3_bytes(clean, voice)
-                    _play_mp3_bytes_piped(mp3_bytes, get_settings())
+                    _play_mp3_bytes_piped(mp3_bytes, s_cur, manage_amp=use_bt)
             except Exception as e:
                 set_ai_state(status="error", answer=f"음성 출력 오류: {e}")
                 time.sleep(1.5)
@@ -497,7 +521,9 @@ def ask_gemini_stream_and_speak(prompt_text: str = None, audio_bytes: bytes = No
                 last_speaking_end_ts = time.time()
                 set_ai_state(status="idle")
 
-    worker = threading.Thread(target=_tts_worker, daemon=True)
+    synth_thread = threading.Thread(target=_synth_worker, daemon=True)
+    worker = threading.Thread(target=_play_worker, daemon=True)
+    synth_thread.start()
     worker.start()
 
     full_raw = ""
