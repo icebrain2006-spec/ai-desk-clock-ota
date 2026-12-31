@@ -504,7 +504,8 @@ def build_system_prompt():
         f"현재 스피커 볼륨: {cur_vol}%\n"
         f"사용자 일정:\n{events}\n\n"
         f"장치 제어 규칙 (반드시 준수):\n"
-        f"1) 사용자가 볼륨을 올리거나 줄이거나 특정 숫자로 맞춰달라고 하면, 응답 맨 앞에 `[ACTION:VOLUME:숫자]`(5~800 사이 정수, 최대 800)를 붙이고 이어서 한국어로 짧게 확인 답변을 하세요. (예: `[ACTION:VOLUME:600] 네, 볼륨을 600퍼센트로 올렸습니다.`)\n\n"
+        f"1) 음성 질문이 첨부된 경우, 응답 맨 앞에 `[Q:사용자가 말한 한국어 원문]`을 한 번만 적으세요. (예: `[Q:오늘 날씨 어때?] 오늘은 맑습니다.`)\n"
+        f"2) 사용자가 볼륨을 올리거나 줄이거나 특정 숫자로 맞춰달라고 하면, 응답 앞부분에 `[ACTION:VOLUME:숫자]`(5~800 사이 정수, 최대 800)를 붙이고 이어서 한국어로 짧게 확인 답변을 하세요. (예: `[ACTION:VOLUME:600] 네, 볼륨을 600퍼센트로 올렸습니다.`)\n\n"
         f"답변 규칙:\n"
         f"- 스피커 음성으로 읽어줄 것이므로 마크다운 기호(*, #, -, 이모지 등)를 쓰지 마세요.\n"
         f"- 1~3문장의 자연스럽고 친절한 한국어 구어체로 간결하게 답하세요."
@@ -542,6 +543,15 @@ def ask_gemini_stream_and_speak(prompt_text: str = None, audio_bytes: bytes = No
     elif prompt_text:
         contents.append(prompt_text)
 
+    def _strip_tags(txt: str):
+        q_val = ""
+        qm = re.search(r"\[Q:([^\]]+)\]", txt)
+        if qm:
+            q_val = qm.group(1).strip()
+            txt = re.sub(r"\[Q:[^\]]+\]\s*", "", txt)
+        txt = re.sub(r"\[ACTION:VOLUME:\d+\]\s*", "", txt)
+        return q_val, txt.strip()
+
     full_raw = ""
     try:
         stream = client.models.generate_content_stream(model=model, contents=contents, config=cfg)
@@ -550,7 +560,9 @@ def ask_gemini_stream_and_speak(prompt_text: str = None, audio_bytes: bytes = No
             if not piece:
                 continue
             full_raw += piece
-            display_txt = re.sub(r"\[ACTION:VOLUME:\d+\]\s*", "", full_raw).strip()
+            q_txt, display_txt = _strip_tags(full_raw)
+            if q_txt:
+                set_ai_state(question=q_txt)
             if display_txt:
                 set_ai_state(answer=display_txt)
     except Exception:
@@ -561,9 +573,10 @@ def ask_gemini_stream_and_speak(prompt_text: str = None, audio_bytes: bytes = No
     if vol_m:
         new_vol = max(5, min(800, int(vol_m.group(1))))
         update_settings({"volume": str(new_vol)})
-        full_raw = re.sub(r"\[ACTION:VOLUME:\d+\]\s*", "", full_raw).strip()
 
-    answer = full_raw.strip()
+    q_final, answer = _strip_tags(full_raw)
+    if q_final:
+        set_ai_state(question=q_final)
     if answer:
         set_ai_state(status="speaking", answer=answer)
         def _speak_now():
@@ -881,9 +894,9 @@ def wake_word_loop():
     proc = None
     wake_name = cur_name
     rec = _build_recognizer(wake_name)
-    rec_q = vosk.KaldiRecognizer(model, 16000)  # Reusable full-vocab recognizer for instant live captions
-    last_live_txt = ""
     mode = "wake"  # wake | chime_drain | record
+    max_rec_rms = 0.0
+    last_meter_ts = 0.0
     drain_chunks = 0
     frames = []
     heard_speech = False
@@ -932,54 +945,40 @@ def wake_word_loop():
                     noise_samples = []
                     speech_thresh = 450.0
                     rec_idx = 0
-                    rec_q.Reset()
-                    last_live_txt = ""
+                    max_rec_rms = 0.0
+                    last_meter_ts = 0.0
                     set_ai_state(status="listening", question=trigger_label, answer="👂 듣는 중... 지금 말씀하세요!")
                 continue
 
-            # Mode 2: recording user question directly from live persistent stream (+ real-time caption)
+            # Mode 2: zero-lag real-time recording (NO full-vocab Vosk here -> 1x real-time speed!)
             if mode == "record":
                 frames.append(pcm16k.tobytes())
                 c_rms = float(np.sqrt(np.mean(pcm16k.astype(np.float32) ** 2)))
-                if rec_idx == 0:
-                    max_rec_rms = 0.0
-                max_rec_rms = max(max_rec_rms, c_rms)
-                try:
-                    if rec_q.AcceptWaveform(pcm16k.tobytes()):
-                        live_txt = json.loads(rec_q.Result()).get("text", "").strip()
-                    else:
-                        live_txt = json.loads(rec_q.PartialResult()).get("partial", "").strip()
-                    if live_txt and live_txt != last_live_txt:
-                        last_live_txt = live_txt
-                        print(f"[CAPTION] '{live_txt}'", flush=True)
-                        set_ai_state(status="listening", question=f"듣는 중: {live_txt}", answer=f"👂 {live_txt}")
-                except Exception as e:
-                    print(f"[CAPTION_ERR] {e}", flush=True)
+                if c_rms > max_rec_rms:
+                    max_rec_rms = c_rms
                 rec_idx += 1
                 if rec_idx <= 3:
                     noise_samples.append(c_rms)
                     if rec_idx == 3:
                         avg_noise = sum(noise_samples) / len(noise_samples)
-                        speech_thresh = max(450.0, avg_noise * 2.2)
+                        speech_thresh = max(450.0, avg_noise * 2.0)
                     continue
                 if c_rms >= speech_thresh:
-                    if not heard_speech and not last_live_txt:
-                        set_ai_state(status="listening", answer="🔴 말소리 감지 중...")
                     heard_speech = True
                     silent_chunks = 0
                 elif heard_speech:
                     silent_chunks += 1
+                # Smooth live level meter on screen every ~0.24s
+                now_t = time.time()
+                if now_t - last_meter_ts >= 0.24:
+                    last_meter_ts = now_t
+                    lvl = max(1, min(6, int(c_rms / max(300.0, speech_thresh * 0.5))))
+                    bars = "▮" * lvl + "▯" * (6 - lvl)
+                    lbl = f"🔴 말소리 감지 중 {bars} ({rec_idx * 0.08:.1f}초)" if heard_speech else f"👂 듣는 중 {bars} ({rec_idx * 0.08:.1f}초)"
+                    set_ai_state(status="listening", answer=lbl)
                 if (heard_speech and silent_chunks >= 8) or rec_idx >= max_chunks:
                     mode = "wake"
-                    try:
-                        tail_txt = json.loads(rec_q.FinalResult()).get("text", "").strip()
-                        if tail_txt:
-                            last_live_txt = tail_txt
-                    except Exception as e:
-                        print(f"[CAPTION_FINAL_ERR] {e}", flush=True)
-                    print(f"[REC] chunks={rec_idx} max_rms={max_rec_rms:.0f} thresh={speech_thresh:.0f} heard={heard_speech} caption='{last_live_txt}'", flush=True)
-                    final_q = last_live_txt or trigger_label
-                    last_live_txt = ""
+                    print(f"[REC] chunks={rec_idx} max_rms={max_rec_rms:.0f} thresh={speech_thresh:.0f} heard={heard_speech}", flush=True)
                     if frames:
                         buf = io.BytesIO()
                         with wave.open(buf, "wb") as wf:
@@ -990,7 +989,7 @@ def wake_word_loop():
                         wav_bytes = buf.getvalue()
                         threading.Thread(
                             target=_process_question_audio,
-                            args=(wav_bytes, final_q, wake_name),
+                            args=(wav_bytes, trigger_label, wake_name),
                             daemon=True,
                         ).start()
                     else:
